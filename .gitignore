@@ -1,0 +1,15 @@
+# Operating System Files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary & Log Files
+*.tmp
+*.bak
+*.log
+
+# Build Caches
+__pycache__/
+*.swp
+*.swo
+*~
