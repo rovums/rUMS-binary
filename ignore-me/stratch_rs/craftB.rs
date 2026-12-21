@@ -1,3 +1,29 @@
+pub(crate) fn set_resolution(doc: &mut Document, dpi: f32) {
+    let old = std::mem::replace(&mut doc.resolution_dpi, dpi);
+    if !(old.is_finite() && old > 0.0 && dpi.is_finite() && dpi > 0.0) || old == dpi {
+        return;
+    }
+    let k = f64::from(dpi) / f64::from(old);
+    let grow = Affine::scale(k);
+    crate::image_cmds::for_each_layer(&mut doc.layers, &mut |l| {
+        let LayerContent::Text(t) = &mut l.content else { return };
+        t.transform = t.transform.mul(&Affine::scale(1.0 / k));
+        match &mut t.shape {
+            photocraft_doc::text::TextShape::Box { x, y, width, height } => {
+                for v in [x, y, width, height] {
+                    *v = grown(*v, k);
+                }
+            }
+            photocraft_doc::text::TextShape::Path { path, start, .. } => {
+                path.knots.iter_mut().for_each(|kn| *kn = kn.transform(&grow));
+                *start = grown(*start, k);
+            }
+            photocraft_doc::text::TextShape::Area { path } => *path = path.transform(&grow),
+            photocraft_doc::text::TextShape::Point => {}
+        }
+        retag_text(dpi, t);
+    });
+}
 
 
 
@@ -5,12 +31,278 @@
 
 
 
+pub(crate) fn retarget_type_resolution(doc: &mut Document, dpi: f32) {
+    
+    let effective = |d: f32| if d.is_finite() && d > 0.0 { f64::from(d) } else { 72.0 };
+    let old = std::mem::replace(&mut doc.resolution_dpi, dpi);
+    let k = effective(old) / effective(dpi);
+    if !(k.is_finite() && k > 0.0) || k == 1.0 {
+        return;
+    }
+    crate::image_cmds::for_each_layer(&mut doc.layers, &mut |l| {
+        let LayerContent::Text(t) = &mut l.content else { return };
+        t.size_pt = point_size(t.size_pt, k);
+        for r in &mut t.runs {
+            let st = &mut r.style;
+            st.size_pt = point_size(st.size_pt, k);
+            st.leading_pt = st.leading_pt.map(|v| point_size(v, k));
+            st.baseline_shift_pt = grown(st.baseline_shift_pt, k);
+        }
+        for p in &mut t.paragraphs {
+            let st = &mut p.style;
+            for v in [&mut st.first_line_indent_pt, &mut st.start_indent_pt, &mut st.end_indent_pt, &mut st.space_before_pt, &mut st.space_after_pt] {
+                *v = grown(*v, k);
+            }
+        }
+        retag_text(dpi, t);
+    });
+    
+    
+    let st = &mut doc.text_styles;
+    let sets = st
+        .character
+        .iter_mut()
+        .map(|c| &mut c.attrs)
+        .chain(st.paragraph.iter_mut().chain([&mut st.basic]).flat_map(|p| [&mut p.para_attrs, &mut p.char_attrs]));
+    for attrs in sets {
+        for (key, v) in attrs.iter_mut() {
+            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else { continue };
+            let n = n as f32;
+            let scaled = match key.as_str() {
+                "size_pt" | "leading_pt" => point_size(n, k),
+                "baseline_shift_pt" | "first_line_indent_pt" | "start_indent_pt" | "end_indent_pt" | "space_before_pt" | "space_after_pt" => grown(n, k),
+                _ => continue,
+            };
+            *v = serde_json::json!(scaled);
+        }
+    }
+}
+
+
+
+fn point_size(v: f32, k: f64) -> f32 {
+    let out = grown(v, k);
+    if v > 0.0 && out <= 0.0 { f32::MIN_POSITIVE } else { out }
+}
+
+
+fn grown(v: f32, k: f64) -> f32 {
+    (f64::from(v) * k).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+}
+
+
+
+
+pub(crate) fn transform_layer_geometry(l: &mut Layer, a: &Affine, content: bool, dpi: f32) {
+    transform_layer_geometry_with_artboards(l, a, content, dpi, &|r| map_rect(a, r));
+}
+
+fn transform_layer_geometry_with_artboards(l: &mut Layer, a: &Affine, content: bool, dpi: f32, artboard_rect: &impl Fn(Rect) -> Rect) {
+    if content && let Some(f) = &mut l.frame {
+        f.transform = a.mul(&f.transform);
+        
+        
+        if !f.valid() {
+            l.frame = None;
+        }
+    }
+    if let Some(vm) = l.vector_mask.as_mut()
+        && (content || !vm.linked)
+    {
+        vm.path = vm.path.transform(a);
+    }
+    if let Some((x, y)) = l.effects.reference {
+        let p = map_pt(a, [x, y]);
+        l.effects.reference = Some((p[0], p[1]));
+    }
+    if !content {
+        
+        l.fill_cache = None;
+    } else if let Some(fc) = &mut l.fill_cache {
+        map_fill(a, &mut fc.fill);
+    }
+    match &mut l.content {
+        LayerContent::Fill(f) => map_fill(a, f),
+        LayerContent::Shape(sh) => {
+            if let Some(f) = &mut sh.fill {
+                map_fill(a, f);
+            }
+            if let Some(st) = &mut sh.stroke {
+                map_fill(a, &mut st.paint);
+            }
+            if content {
+                crate::vector_cmds::transform_shape(sh, a);
+            }
+        }
+        LayerContent::Text(t) if content => {
+            t.transform = a.mul(&t.transform);
+            retag_text(dpi, t);
+        }
+        LayerContent::Smart(sm) if content => crate::smart_cmds::transform_placement(sm, a),
+        LayerContent::Group(g) => {
+            if let Some(ab) = &mut g.artboard {
+                ab.rect = artboard_rect(ab.rect);
+            }
+            for c in &mut g.children {
+                transform_layer_geometry_with_artboards(c, a, content, dpi, artboard_rect);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn set_resolution(doc: &mut Document, dpi: f32) {
+    let old = std::mem::replace(&mut doc.resolution_dpi, dpi);
+    if !(old.is_finite() && old > 0.0 && dpi.is_finite() && dpi > 0.0) || old == dpi {
+        return;
+    }
+    let k = f64::from(dpi) / f64::from(old);
+    let grow = Affine::scale(k);
+    crate::image_cmds::for_each_layer(&mut doc.layers, &mut |l| {
+        let LayerContent::Text(t) = &mut l.content else { return };
+        t.transform = t.transform.mul(&Affine::scale(1.0 / k));
+        match &mut t.shape {
+            photocraft_doc::text::TextShape::Box { x, y, width, height } => {
+                for v in [x, y, width, height] {
+                    *v = grown(*v, k);
+                }
+            }
+            photocraft_doc::text::TextShape::Path { path, start, .. } => {
+                path.knots.iter_mut().for_each(|kn| *kn = kn.transform(&grow));
+                *start = grown(*start, k);
+            }
+            photocraft_doc::text::TextShape::Area { path } => *path = path.transform(&grow),
+            photocraft_doc::text::TextShape::Point => {}
+        }
+        retag_text(dpi, t);
+    });
+}
 
 
 
 
 
 
+
+pub(crate) fn retarget_type_resolution(doc: &mut Document, dpi: f32) {
+    
+    let effective = |d: f32| if d.is_finite() && d > 0.0 { f64::from(d) } else { 72.0 };
+    let old = std::mem::replace(&mut doc.resolution_dpi, dpi);
+    let k = effective(old) / effective(dpi);
+    if !(k.is_finite() && k > 0.0) || k == 1.0 {
+        return;
+    }
+    crate::image_cmds::for_each_layer(&mut doc.layers, &mut |l| {
+        let LayerContent::Text(t) = &mut l.content else { return };
+        t.size_pt = point_size(t.size_pt, k);
+        for r in &mut t.runs {
+            let st = &mut r.style;
+            st.size_pt = point_size(st.size_pt, k);
+            st.leading_pt = st.leading_pt.map(|v| point_size(v, k));
+            st.baseline_shift_pt = grown(st.baseline_shift_pt, k);
+        }
+        for p in &mut t.paragraphs {
+            let st = &mut p.style;
+            for v in [&mut st.first_line_indent_pt, &mut st.start_indent_pt, &mut st.end_indent_pt, &mut st.space_before_pt, &mut st.space_after_pt] {
+                *v = grown(*v, k);
+            }
+        }
+        retag_text(dpi, t);
+    });
+    
+    
+    let st = &mut doc.text_styles;
+    let sets = st
+        .character
+        .iter_mut()
+        .map(|c| &mut c.attrs)
+        .chain(st.paragraph.iter_mut().chain([&mut st.basic]).flat_map(|p| [&mut p.para_attrs, &mut p.char_attrs]));
+    for attrs in sets {
+        for (key, v) in attrs.iter_mut() {
+            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else { continue };
+            let n = n as f32;
+            let scaled = match key.as_str() {
+                "size_pt" | "leading_pt" => point_size(n, k),
+                "baseline_shift_pt" | "first_line_indent_pt" | "start_indent_pt" | "end_indent_pt" | "space_before_pt" | "space_after_pt" => grown(n, k),
+                _ => continue,
+            };
+            *v = serde_json::json!(scaled);
+        }
+    }
+}
+
+
+
+fn point_size(v: f32, k: f64) -> f32 {
+    let out = grown(v, k);
+    if v > 0.0 && out <= 0.0 { f32::MIN_POSITIVE } else { out }
+}
+
+
+fn grown(v: f32, k: f64) -> f32 {
+    (f64::from(v) * k).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+}
+
+
+
+
+pub(crate) fn transform_layer_geometry(l: &mut Layer, a: &Affine, content: bool, dpi: f32) {
+    transform_layer_geometry_with_artboards(l, a, content, dpi, &|r| map_rect(a, r));
+}
+
+fn transform_layer_geometry_with_artboards(l: &mut Layer, a: &Affine, content: bool, dpi: f32, artboard_rect: &impl Fn(Rect) -> Rect) {
+    if content && let Some(f) = &mut l.frame {
+        f.transform = a.mul(&f.transform);
+        
+        
+        if !f.valid() {
+            l.frame = None;
+        }
+    }
+    if let Some(vm) = l.vector_mask.as_mut()
+        && (content || !vm.linked)
+    {
+        vm.path = vm.path.transform(a);
+    }
+    if let Some((x, y)) = l.effects.reference {
+        let p = map_pt(a, [x, y]);
+        l.effects.reference = Some((p[0], p[1]));
+    }
+    if !content {
+        
+        l.fill_cache = None;
+    } else if let Some(fc) = &mut l.fill_cache {
+        map_fill(a, &mut fc.fill);
+    }
+    match &mut l.content {
+        LayerContent::Fill(f) => map_fill(a, f),
+        LayerContent::Shape(sh) => {
+            if let Some(f) = &mut sh.fill {
+                map_fill(a, f);
+            }
+            if let Some(st) = &mut sh.stroke {
+                map_fill(a, &mut st.paint);
+            }
+            if content {
+                crate::vector_cmds::transform_shape(sh, a);
+            }
+        }
+        LayerContent::Text(t) if content => {
+            t.transform = a.mul(&t.transform);
+            retag_text(dpi, t);
+        }
+        LayerContent::Smart(sm) if content => crate::smart_cmds::transform_placement(sm, a),
+        LayerContent::Group(g) => {
+            if let Some(ab) = &mut g.artboard {
+                ab.rect = artboard_rect(ab.rect);
+            }
+            for c in &mut g.children {
+                transform_layer_geometry_with_artboards(c, a, content, dpi, artboard_rect);
+            }
+        }
+        _ => {}
+    }
+}
 
 use std::sync::Arc;
 
